@@ -52,9 +52,9 @@
 	"splash_screen=echo Show splash screen... && " \
 		"mango video bg.hex ffffff;" \
 		"mango video fg.hex 000000;" \
-		"mango video clear;" \
+		"mango video fill;" \
 		"mango config load ${bmp_addr_r} /splash.bmp ${bmp_maxsize} && " \
-		"bmp display ${bmp_addr_r} m m; " \
+		"bmp display ${bmp_addr_r} m m || mango video sync; " \
 		"fdt addr ${fdtcontroladdr} && " \
 		"fdt get value board / model && " \
 		"if test \"${board}\" = \"SBT Instruments Zeus\"; then " \
@@ -72,9 +72,9 @@
 		"if test \"${wakereason}\" = \"charging\"; then " \
 			"mango video bg.hex 000000;" \
 			"mango video fg.hex ffffff;" \
-			"mango video clear;" \
+			"mango video fill;" \
 			"mango resource getaddr battery-charging.bmp bmp_addr_r && " \
-			"bmp display ${bmp_addr_r} m m;" \
+			"bmp display ${bmp_addr_r} m m || mango video sync;" \
 			"sleep 5;" \
 			"mango pmic shutdown;" \
 		"fi\0" \

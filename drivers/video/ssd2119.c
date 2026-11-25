@@ -14,6 +14,8 @@
 #include <video.h>
 #include <spi.h>
 #include <asm/gpio.h>
+#include <serial.h>
+#include <time.h>
 
 #include <linux/compat.h>
 #include <linux/delay.h>
@@ -41,6 +43,8 @@ struct ssd2119_priv {
 	struct gpio_desc reset, dc;
 	struct udevice *backlight;
 	struct buf16 tx_buf;
+	/* Frames written to GRAM so far (see ssd2119_video_sync) */
+	unsigned int frames;
 };
 
 enum ssd2119_spi_mode {
@@ -162,6 +166,9 @@ static int ssd2119_video_sync(struct udevice *dev)
 {
 	int ret;
 	struct video_priv *uc_priv = dev_get_uclass_priv(dev);
+	struct ssd2119_priv *priv = dev_get_priv(dev);
+	ulong start = get_timer(0);
+	char line[64];
 	/* Claim bus before SPI transfers */
 	ret = dm_spi_claim_bus(dev);
 	if (ret)
@@ -183,6 +190,28 @@ static int ssd2119_video_sync(struct udevice *dev)
 		goto release_bus;
 release_bus:
 	dm_spi_release_bus(dev);
+	if (ret)
+		goto out;
+	/*
+	 * One line per frame, straight to the serial port. Not printf: if
+	 * the video console were stdout, printf would sync again from here.
+	 */
+	++priv->frames;
+	snprintf(line, sizeof(line), "Display: frame %u written in %lu ms\n",
+		 priv->frames, get_timer(start));
+	serial_puts(line);
+	/*
+	 * The backlight comes on only once the panel holds a whole frame,
+	 * so nothing before it shows (sbt/sbtos#109).
+	 */
+	if (priv->frames == 1) {
+		ret = backlight_enable(priv->backlight);
+		if (ret) {
+			dev_err(dev, "Cannot enable backlight: %d\n", ret);
+			goto out;
+		}
+		serial_puts("Display: backlight on\n");
+	}
 out:
 	return ret;
 }
@@ -295,11 +324,11 @@ static int ssd2119_probe(struct udevice *dev)
 		dev_err(dev, "Cannot get backlight: %d\n", ret);
 		return ret;
 	}
-	ret = backlight_enable(priv->backlight);
-	if (ret) {
-		dev_err(dev, "Cannot enable backlight: %d\n", ret);
-		return ret;
-	}
+	/*
+	 * Leave the backlight off. It is off from power on, and the first
+	 * frame written turns it on (ssd2119_video_sync). Until then, the
+	 * panel's reset, its init and whatever its GRAM holds stay dark.
+	 */
 
 	/* Init sequence */
 	ret = ssd2119_init(dev);

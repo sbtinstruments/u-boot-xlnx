@@ -180,6 +180,21 @@ static int do_mango_video(struct cmd_tbl *cmdtp, int flag, int argc,
 		}
 		return CMD_RET_SUCCESS;
 	}
+	/* fill: fill the frame buffer with background color, without a sync
+	 *
+	 * Compose a frame on top (e.g., "bmp display") and that syncs it once.
+	 */
+	if (0 == strcmp(argv[0], "fill")) {
+		video_fill(dev);
+		return CMD_RET_SUCCESS;
+	}
+	/* sync: write the frame buffer to the display */
+	if (0 == strcmp(argv[0], "sync")) {
+		if (video_sync(dev, true)) {
+			return CMD_RET_FAILURE;
+		}
+		return CMD_RET_SUCCESS;
+	}
 	/* cursor.px: set the video console cursor in pixel coordinates
 	 *
 	 * Alternatively, use the "setcurs" command that uses column/row coordinates.

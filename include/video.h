@@ -154,6 +154,16 @@ int video_reserve(ulong *addrp);
  * @return 0
  */
 int video_clear(struct udevice *dev);
+
+/**
+ * video_fill() - Fill a device's frame buffer with the background color.
+ *
+ * Unlike video_clear(), this does not sync the frame buffer to the device.
+ * A caller can compose a whole frame and sync it once.
+ *
+ * @dev:	Device to fill
+ */
+void video_fill(struct udevice *dev);
 #endif /* CONFIG_DM_VIDEO */
 
 /**

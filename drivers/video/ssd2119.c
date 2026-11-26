@@ -8,7 +8,6 @@
 #include <common.h>
 #include <dm.h>
 #include <dm/device_compat.h>
-#include <backlight.h>
 #include <fdtdec.h>
 #include <fdt_support.h>
 #include <video.h>
@@ -27,6 +26,7 @@
 
 #define SSD2119_REG_OUTPUT_CONTROL		0x01
 #define SSD2119_REG_ENTRY_MODE			0x11
+#define SSD2119_REG_DISPLAY_CONTROL		0x07
 
 #define SSD2119_ENTRY_MODE_UPPER_BITS	0x6E40
 #define SSD2119_ROT_0					0x30
@@ -41,7 +41,6 @@ struct buf16 {
 
 struct ssd2119_priv {
 	struct gpio_desc reset, dc;
-	struct udevice *backlight;
 	struct buf16 tx_buf;
 	/* Frames written to GRAM so far (see ssd2119_video_sync) */
 	unsigned int frames;
@@ -188,6 +187,13 @@ static int ssd2119_video_sync(struct udevice *dev)
 	ret = ssd2119_write_gram(dev, uc_priv->fb, uc_priv->fb_size / sizeof(uint16_t));
 	if (ret)
 		goto release_bus;
+	/*
+	 * The display stays off until GRAM holds a whole frame, then shows
+	 * it at once. The FSBL turned the backlight on right after the
+	 * bitstream, so the panel shows white until here (sbt/sbtos#110).
+	 */
+	if (priv->frames == 0)
+		ret = ssd2119_command(dev, SSD2119_REG_DISPLAY_CONTROL, 0x00, 0x33);
 release_bus:
 	dm_spi_release_bus(dev);
 	if (ret)
@@ -200,18 +206,8 @@ release_bus:
 	snprintf(line, sizeof(line), "Display: frame %u written in %lu ms\n",
 		 priv->frames, get_timer(start));
 	serial_puts(line);
-	/*
-	 * The backlight comes on only once the panel holds a whole frame,
-	 * so nothing before it shows (sbt/sbtos#109).
-	 */
-	if (priv->frames == 1) {
-		ret = backlight_enable(priv->backlight);
-		if (ret) {
-			dev_err(dev, "Cannot enable backlight: %d\n", ret);
-			goto out;
-		}
-		serial_puts("Display: backlight on\n");
-	}
+	if (priv->frames == 1)
+		serial_puts("Display: display on\n");
 out:
 	return ret;
 }
@@ -270,7 +266,8 @@ static int ssd2119_init(struct udevice *dev)
 		{0x37, 0x03, 0x00},
 		{0x3A, 0x12, 0x00},
 		{0x3B, 0x08, 0x00},
-		{0x07, 0x00, 0x33},
+		/* Display off until the first frame is in GRAM (ssd2119_video_sync) */
+		{SSD2119_REG_DISPLAY_CONTROL, 0x00, 0x00},
 		{0x22, 0x00, 0x00},
 	};
 	ret = ssd2119_command_array(dev, init_cmds, sizeof(init_cmds) / 3);
@@ -317,17 +314,10 @@ static int ssd2119_probe(struct udevice *dev)
 		return -ENOMEM;
 	}
 
-	/* Backlight */
-	ret = uclass_get_device_by_phandle(UCLASS_PANEL_BACKLIGHT, dev,
-					   "backlight", &priv->backlight);
-	if (ret) {
-		dev_err(dev, "Cannot get backlight: %d\n", ret);
-		return ret;
-	}
 	/*
-	 * Leave the backlight off. It is off from power on, and the first
-	 * frame written turns it on (ssd2119_video_sync). Until then, the
-	 * panel's reset, its init and whatever its GRAM holds stay dark.
+	 * Leave the backlight alone. The FSBL turns it on right after the
+	 * bitstream loads (sbt/sbtos#110), so the panel shows white from
+	 * power on. Probing pwm-backlight here would rewrite the PWM.
 	 */
 
 	/* Init sequence */

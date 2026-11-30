@@ -27,6 +27,7 @@
 #define SSD2119_REG_OUTPUT_CONTROL		0x01
 #define SSD2119_REG_ENTRY_MODE			0x11
 #define SSD2119_REG_DISPLAY_CONTROL		0x07
+#define SSD2119_REG_SLEEP_MODE			0x10
 
 #define SSD2119_ENTRY_MODE_UPPER_BITS	0x6E40
 #define SSD2119_ROT_0					0x30
@@ -161,6 +162,8 @@ static int ssd2119_write_gram(struct udevice *dev, uint16_t *data, size_t len)
 	return 0;
 }
 
+static int ssd2119_power_up(struct udevice *dev);
+
 static int ssd2119_video_sync(struct udevice *dev)
 {
 	int ret;
@@ -188,12 +191,14 @@ static int ssd2119_video_sync(struct udevice *dev)
 	if (ret)
 		goto release_bus;
 	/*
-	 * The display stays off until GRAM holds a whole frame, then shows
-	 * it at once. The FSBL turned the backlight on right after the
-	 * bitstream, so the panel shows white until here (sbt/sbtos#110).
+	 * The panel sleeps, as after its reset, until GRAM holds a whole
+	 * frame. Sleeping, it shows white under the backlight the FSBL
+	 * turned on. Only now does it power up and show the frame, so
+	 * nothing in between shows: no grey of a powered panel with its
+	 * display off, no GRAM content from before (sbt/sbtos#110).
 	 */
 	if (priv->frames == 0)
-		ret = ssd2119_command(dev, SSD2119_REG_DISPLAY_CONTROL, 0x00, 0x33);
+		ret = ssd2119_power_up(dev);
 release_bus:
 	dm_spi_release_bus(dev);
 	if (ret)
@@ -227,6 +232,29 @@ static int ssd2119_reset(struct udevice *dev)
 	return 0;
 }
 
+/*
+ * Power the panel up and turn its display on. The caller has claimed the
+ * SPI bus. The order after sleep out is the one the init used before
+ * (sbt/sbtos#109): power control, then display on.
+ */
+static int ssd2119_power_up(struct udevice *dev)
+{
+	uint8_t power_up_cmds[][3] = {
+		/* Sleep out */
+		{SSD2119_REG_SLEEP_MODE, 0x00, 0x00},
+		{0x03, 0x6A, 0x38},
+		{0x0C, 0x00, 0x03},
+		{0x0D, 0x00, 0x0A},
+		{0x0E, 0x2E, 0x00},
+		{0x1E, 0x00, 0xBE},
+		{0x12, 0x08, 0xD9},
+		/* Display on */
+		{SSD2119_REG_DISPLAY_CONTROL, 0x00, 0x33},
+	};
+	return ssd2119_command_array(dev, power_up_cmds,
+				     sizeof(power_up_cmds) / 3);
+}
+
 static int ssd2119_init(struct udevice *dev)
 {
 	int ret;
@@ -239,10 +267,14 @@ static int ssd2119_init(struct udevice *dev)
 	if (ret)
 		goto out;
 
+	/*
+	 * Configure the panel but leave it asleep, as its reset left it.
+	 * Sleeping, it shows white. The first frame written powers it up
+	 * (ssd2119_power_up from ssd2119_video_sync, sbt/sbtos#110).
+	 */
 	uint8_t init_cmds[][3] = {
 		{0x28, 0x00, 0x06},
 		{0x00, 0x00, 0x01},
-		{0x10, 0x00, 0x00},
 		{SSD2119_REG_OUTPUT_CONTROL, 0x30, 0xEF},
 		{0x02, 0x06, 0x00},
 		{0x03, 0x6A, 0x38},
@@ -266,7 +298,7 @@ static int ssd2119_init(struct udevice *dev)
 		{0x37, 0x03, 0x00},
 		{0x3A, 0x12, 0x00},
 		{0x3B, 0x08, 0x00},
-		/* Display off until the first frame is in GRAM (ssd2119_video_sync) */
+		/* Display off, asleep: R10h keeps its reset value (sleep) */
 		{SSD2119_REG_DISPLAY_CONTROL, 0x00, 0x00},
 		{0x22, 0x00, 0x00},
 	};

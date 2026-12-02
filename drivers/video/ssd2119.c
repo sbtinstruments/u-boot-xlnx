@@ -162,6 +162,7 @@ static int ssd2119_write_gram(struct udevice *dev, uint16_t *data, size_t len)
 }
 
 static int ssd2119_init(struct udevice *dev);
+static int ssd2119_wake(struct udevice *dev);
 
 static int ssd2119_video_sync(struct udevice *dev)
 {
@@ -169,12 +170,14 @@ static int ssd2119_video_sync(struct udevice *dev)
 	struct video_priv *uc_priv = dev_get_uclass_priv(dev);
 	struct ssd2119_priv *priv = dev_get_priv(dev);
 	ulong start;
+	ulong frame_ms = 0;
+	ulong wake_ms = 0;
 	char line[64];
 	/*
-	 * The panel wakes only for its first frame. Until here it stays as
-	 * power on left it, white under the backlight the FSBL turned on.
-	 * Woken, with its display off, it looks dim, so the frame follows
-	 * at once (sbt/sbtos#110).
+	 * The first frame goes into GRAM while the panel still sleeps. Until
+	 * it wakes, it stays as power on left it, white under the backlight
+	 * the FSBL turned on. Awake with its display off, it looks dark, so
+	 * it wakes only once GRAM holds the frame (sbt/sbtos#110).
 	 */
 	if (priv->frames == 0) {
 		snprintf(line, sizeof(line), "Display: frame buffer at 0x%lx\n",
@@ -205,13 +208,13 @@ static int ssd2119_video_sync(struct udevice *dev)
 	ret = ssd2119_write_gram(dev, uc_priv->fb, uc_priv->fb_size / sizeof(uint16_t));
 	if (ret)
 		goto release_bus;
-	/*
-	 * The display stays off until GRAM holds a whole frame, then shows
-	 * it at once. The FSBL turned the backlight on right after the
-	 * bitstream, so the panel shows white until here (sbt/sbtos#110).
-	 */
-	if (priv->frames == 0)
-		ret = ssd2119_command(dev, SSD2119_REG_DISPLAY_CONTROL, 0x00, 0x33);
+	frame_ms = get_timer(start);
+	/* GRAM holds the whole first frame: wake the panel and show it */
+	if (priv->frames == 0) {
+		start = get_timer(0);
+		ret = ssd2119_wake(dev);
+		wake_ms = get_timer(start);
+	}
 release_bus:
 	dm_spi_release_bus(dev);
 	if (ret)
@@ -222,10 +225,14 @@ release_bus:
 	 */
 	++priv->frames;
 	snprintf(line, sizeof(line), "Display: frame %u written in %lu ms\n",
-		 priv->frames, get_timer(start));
+		 priv->frames, frame_ms);
 	serial_puts(line);
-	if (priv->frames == 1)
+	if (priv->frames == 1) {
+		snprintf(line, sizeof(line),
+			 "Display: sleep out to display on in %lu ms\n", wake_ms);
+		serial_puts(line);
 		serial_puts("Display: display on\n");
+	}
 out:
 	return ret;
 }
@@ -245,6 +252,11 @@ static int ssd2119_reset(struct udevice *dev)
 	return 0;
 }
 
+/*
+ * Reset the panel and set it up for GRAM writes, but leave it asleep: no
+ * sleep out, no power, display off. ssd2119_wake does the rest once GRAM
+ * holds the first frame (sbt/sbtos#110).
+ */
 static int ssd2119_init(struct udevice *dev)
 {
 	int ret;
@@ -259,20 +271,39 @@ static int ssd2119_init(struct udevice *dev)
 
 	uint8_t init_cmds[][3] = {
 		{0x28, 0x00, 0x06},
+		/* Oscillator on, so GRAM takes writes */
 		{0x00, 0x00, 0x01},
-		{0x10, 0x00, 0x00},
+		/* Stay asleep */
+		{0x10, 0x00, 0x01},
 		{SSD2119_REG_OUTPUT_CONTROL, 0x30, 0xEF},
 		{0x02, 0x06, 0x00},
-		{0x03, 0x6A, 0x38},
 		{SSD2119_REG_ENTRY_MODE, 0x6e, 0x70},
 		{0X0F, 0x00, 0x00},
 		{0X0B, 0x53, 0x08},
+		{0x25, 0xA0, 0x00},
+		{0x26, 0x78, 0x00},
+		{SSD2119_REG_DISPLAY_CONTROL, 0x00, 0x00},
+	};
+	ret = ssd2119_command_array(dev, init_cmds, sizeof(init_cmds) / 3);
+
+	dm_spi_release_bus(dev);
+out:
+	return ret;
+}
+
+/*
+ * Wake the panel and show GRAM: sleep out, power, gamma, display on, in
+ * one go. This function assumes that the caller has claimed the SPI bus.
+ */
+static int ssd2119_wake(struct udevice *dev)
+{
+	uint8_t wake_cmds[][3] = {
+		{0x10, 0x00, 0x00},
+		{0x03, 0x6A, 0x38},
 		{0x0C, 0x00, 0x03},
 		{0x0D, 0x00, 0x0A},
 		{0x0E, 0x2E, 0x00},
 		{0x1E, 0x00, 0xBE},
-		{0x25, 0xA0, 0x00},
-		{0x26, 0x78, 0x00},
 		{0x12, 0x08, 0xD9},
 		{0x30, 0x00, 0x00},
 		{0x31, 0x01, 0x04},
@@ -284,18 +315,9 @@ static int ssd2119_init(struct udevice *dev)
 		{0x37, 0x03, 0x00},
 		{0x3A, 0x12, 0x00},
 		{0x3B, 0x08, 0x00},
-		/* Display off until the first frame is in GRAM (ssd2119_video_sync) */
-		{SSD2119_REG_DISPLAY_CONTROL, 0x00, 0x00},
-		{0x22, 0x00, 0x00},
+		{SSD2119_REG_DISPLAY_CONTROL, 0x00, 0x33},
 	};
-	ret = ssd2119_command_array(dev, init_cmds, sizeof(init_cmds) / 3);
-	if (ret)
-		goto release_bus;
-
-release_bus:
-	dm_spi_release_bus(dev);
-out:
-	return ret;
+	return ssd2119_command_array(dev, wake_cmds, sizeof(wake_cmds) / 3);
 }
 
 
@@ -339,8 +361,8 @@ static int ssd2119_probe(struct udevice *dev)
 	 */
 
 	/*
-	 * No init here: the first ssd2119_video_sync resets and inits the
-	 * panel right before it writes the frame (sbt/sbtos#110).
+	 * No init here: the first ssd2119_video_sync resets the panel,
+	 * writes the frame while it sleeps, then wakes it (sbt/sbtos#110).
 	 */
 
 	return 0;

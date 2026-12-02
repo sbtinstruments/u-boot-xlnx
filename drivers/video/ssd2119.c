@@ -161,13 +161,31 @@ static int ssd2119_write_gram(struct udevice *dev, uint16_t *data, size_t len)
 	return 0;
 }
 
+static int ssd2119_init(struct udevice *dev);
+
 static int ssd2119_video_sync(struct udevice *dev)
 {
 	int ret;
 	struct video_priv *uc_priv = dev_get_uclass_priv(dev);
 	struct ssd2119_priv *priv = dev_get_priv(dev);
-	ulong start = get_timer(0);
+	ulong start;
 	char line[64];
+	/*
+	 * The panel wakes only for its first frame. Until here it stays as
+	 * power on left it, white under the backlight the FSBL turned on.
+	 * Woken, with its display off, it looks dim, so the frame follows
+	 * at once (sbt/sbtos#110).
+	 */
+	if (priv->frames == 0) {
+		snprintf(line, sizeof(line), "Display: frame buffer at 0x%lx\n",
+			 (ulong)uc_priv->fb);
+		serial_puts(line);
+		ret = ssd2119_init(dev);
+		if (ret)
+			goto out;
+	}
+	/* The frame time counts the GRAM write alone, not the init */
+	start = get_timer(0);
 	/* Claim bus before SPI transfers */
 	ret = dm_spi_claim_bus(dev);
 	if (ret)
@@ -320,13 +338,27 @@ static int ssd2119_probe(struct udevice *dev)
 	 * power on. Probing pwm-backlight here would rewrite the PWM.
 	 */
 
-	/* Init sequence */
-	ret = ssd2119_init(dev);
-	if (ret) {
-		dev_err(dev, "Failed to initialize SSD2119: %d\n", ret);
-		return ret;
-	}
+	/*
+	 * No init here: the first ssd2119_video_sync resets and inits the
+	 * panel right before it writes the frame (sbt/sbtos#110).
+	 */
 
+	return 0;
+}
+
+/*
+ * Ask for a frame buffer, so video_reserve gives it memory of its own.
+ * Without a size it sat unreserved at address 0 (sbt/sbtos#110). This node
+ * binds after relocation, so the board's defconfig reserves the space with
+ * CONFIG_VIDEO_PCI_DEFAULT_FB_SIZE. A 4 KiB alignment keeps the frame
+ * buffer inside that space wherever its top lies.
+ */
+static int ssd2119_bind(struct udevice *dev)
+{
+	struct video_uc_platdata *plat = dev_get_uclass_platdata(dev);
+
+	plat->size = 320 * 240 * 2;
+	plat->align = 1 << 12;
 	return 0;
 }
 
@@ -363,6 +395,7 @@ U_BOOT_DRIVER(ssd2119) = {
 	.id = UCLASS_VIDEO,
 	.of_match = ssd2119_ids,
 	.ops = &ssd2119_video_ops,
+	.bind = ssd2119_bind,
 	.probe = ssd2119_probe,
 	.remove = ssd2119_remove,
 	.priv_auto_alloc_size = sizeof(struct ssd2119_priv),
